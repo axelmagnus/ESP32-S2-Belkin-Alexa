@@ -1,0 +1,16 @@
+# Local secrets (optional override file for Wi-Fi credentials)
+firmware/esp32_s2_wemo_bridge/config_local.h
+
+# Build artifacts
+build/
+*.bin
+*.elf
+*.map
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store
