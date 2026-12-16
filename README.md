@@ -8,12 +8,13 @@ Local **Matter-to-WeMo bridge** running on an **Adafruit ESP32-S2** so you can c
 Alexa Voice / App  <──(Matter over Wi-Fi/IPv6)──>  Adafruit ESP32-S2  <──(Local UPnP/SOAP HTTP)──>  Belkin F7C027de
                                                          │
                                               SSDP Auto-Discovery +
-                                              4s Physical State Sync
+                                              4s Physical State Sync +
+                                              Web Dashboard (port 80)
 ```
 
 1. **Belkin F7C027de** still exposes a local UPnP/SOAP HTTP API (`http://<WEMO_IP>:49153/upnp/control/basicevent1`) on your 2.4 GHz Wi-Fi LAN — no Belkin cloud required.
 2. **Adafruit ESP32-S2** joins the same 2.4 GHz Wi-Fi network and acts as an official **Matter On/Off Plug-in Unit** (`MatterOnOffPlugin`).
-3. Because the ESP32-S2 has Wi-Fi without Bluetooth Low Energy (BLE), it uses **On-Network Matter Commissioning**: the ESP32-S2 joins your Wi-Fi first, then your Alexa Echo / Alexa App pairs with it directly over your LAN using the printed pairing code or QR code.
+3. Because the ESP32-S2 has Wi-Fi without Bluetooth Low Energy (BLE), it uses **On-Network Matter Commissioning**: the ESP32-S2 joins your Wi-Fi first, then your Alexa Echo / Alexa App pairs with it directly over your LAN.
 4. Turning the plug on/off via Alexa sends a local SOAP `SetBinaryState` command to the F7C027de. Pressing the physical button on the F7C027de is synced back to Alexa every 4 seconds via `GetBinaryState`.
 
 ---
@@ -23,7 +24,7 @@ Alexa Voice / App  <──(Matter over Wi-Fi/IPv6)──>  Adafruit ESP32-S2  <�
 - **Board:** Any Adafruit ESP32-S2 board (e.g., *Adafruit Feather ESP32-S2*, *Feather ESP32-S2 TFT / Reverse TFT*, *QT Py ESP32-S2*, or *Metro ESP32-S2*).
 - **Smart Plug:** Belkin WeMo Switch (`F7C027de`) on your 2.4 GHz Wi-Fi network.
 - **Alexa Hub:** A Matter-compatible Amazon Echo device on the **same local network/subnet**.
-- **Software:** Arduino IDE 2.x (or `arduino-cli`) with **ESP32 Arduino Core >= 3.1** (tested with `esp32:esp32 4.0.0`).
+- **Software:** Arduino IDE 2.x (or `arduino-cli`) with **ESP32 Arduino Core >= 3.1** (compile-verified with `esp32:esp32 4.0.0`).
 
 ---
 
@@ -69,62 +70,54 @@ Optional overrides in `config_local.h`:
 ### 2. Flash with Arduino IDE
 1. Open [`firmware/esp32_s2_wemo_bridge/esp32_s2_wemo_bridge.ino`](firmware/esp32_s2_wemo_bridge/esp32_s2_wemo_bridge.ino).
 2. Under **Tools -> Board**, pick your Adafruit ESP32-S2 board (e.g., *Adafruit Feather ESP32-S2* or *Adafruit QT Py ESP32-S2*).
-3. Set these **Tools** options (critical for Matter on 4 MB flash):
-   - **Partition Scheme:** `Matter 4MB with spiffs` (or `Huge APP (3MB No OTA/1MB SPIFFS)`)
-   - **USB CDC On Boot:** `Enabled`
+3. Set these **Tools** options (**required** on ESP32-S2 so Matter fits in internal `.dram0.bss` SRAM):
+   - **Partition Scheme:** `Matter 4MB with spiffs`
+   - **USB CDC On Boot:** `Disabled` *(TinyUSB CDC + Matter exceeds ESP32-S2 static DRAM; use the built-in web dashboard instead of USB Serial)*
+   - **PSRAM:** `Disabled` *(SPIRAM static tables overflow `.dram0.bss` when combined with Matter)*
+   - **Upload Mode:** `Internal USB`
    - **Erase All Flash Before Sketch Upload:** `Enabled` (recommended on first flash)
-4. Click **Upload**. *(Tip: if the board doesn't enter bootloader automatically, hold `BOOT`, tap `RESET`, then release `BOOT`.)*
+4. Put the board into ROM bootloader mode: **hold `BOOT` (`D0`), tap `RESET`, then release `BOOT`**.
+5. Select the port and click **Upload**, then press **`RESET`** once flashing finishes.
 
 ### Or flash with `arduino-cli`
-Example for *Adafruit Feather ESP32-S2* (adjust FQBN for `adafruit_qtpy_esp32s2`, `adafruit_metro_esp32s2`, etc.):
+Example for *Adafruit Feather ESP32-S2* (swap `adafruit_feather_esp32s2` for `adafruit_qtpy_esp32s2` or `adafruit_metro_esp32s2` as needed):
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:adafruit_feather_esp32s2:PartitionScheme=matter,CDCOnBoot=cdc firmware/esp32_s2_wemo_bridge
-arduino-cli upload -p /dev/cu.usbmodem* --fqbn esp32:esp32:adafruit_feather_esp32s2:PartitionScheme=matter,CDCOnBoot=cdc firmware/esp32_s2_wemo_bridge
+arduino-cli compile --fqbn esp32:esp32:adafruit_feather_esp32s2:PartitionScheme=matter,CDCOnBoot=default,PSRAM=disabled firmware/esp32_s2_wemo_bridge
+# Hold BOOT + tap RESET on the board, then run:
+arduino-cli upload -p /dev/cu.usbmodem* --fqbn esp32:esp32:adafruit_feather_esp32s2:PartitionScheme=matter,CDCOnBoot=default,PSRAM=disabled firmware/esp32_s2_wemo_bridge
 ```
 
 ---
 
 ## Step 3: Pair with Amazon Alexa (Matter)
 
-1. Open the **Serial Monitor** at **115200 baud** (`arduino-cli monitor -p /dev/cu.usbmodem* -c baudrate=115200`).
-2. Once the ESP32-S2 connects to Wi-Fi, it prints:
-   - **Manual Pairing Code** (11-digit number)
-   - **QR Code URL** (open in a browser if you prefer scanning)
-3. On your phone, ensure you are on the **same Wi-Fi network** as your Echo and ESP32-S2:
+1. Find the ESP32-S2's IP address in your router's DHCP list (hostname `esp32-wemo-bridge`) and open **`http://<ESP32_IP>/`** in a web browser.
+   - The dashboard shows your **Manual Pairing Code** (Arduino Matter default test code is `34970112332`), an **Open Matter QR Code** link, WeMo discovery status, and manual ON/OFF test buttons.
+2. On your phone (connected to the **same Wi-Fi network** as your Echo and ESP32-S2):
    - Open the **Amazon Alexa** app.
    - Tap **Devices** -> **`+`** -> **Add Device** -> **Matter** -> **Yes** (it has a Matter logo).
-   - Tap **Try Numeric Code Instead** and enter the 11-digit pairing code (or scan the QR code from the URL).
+   - Tap **Try Numeric Code Instead** and enter the 11-digit pairing code shown on `http://<ESP32_IP>/` (or open the QR code link on your computer and scan it).
    - Alexa discovers the ESP32-S2 on your local network, pairs it, and adds it as a plug you can rename (e.g., *"Living Room Lamp"*).
-
-> **Note:** On first boot before commissioning, `matterWaitUntilReady()` waits up to 5 minutes for pairing before restarting cleanly. If you need the pairing code printed again, type `pair` in the Serial Monitor.
 
 ---
 
-## Serial Console & Resetting
+## Resetting / Re-Pairing
 
-Open Serial Monitor at `115200` baud and type any command:
-
-| Command | Action |
-| --- | --- |
-| `status` | Show Wi-Fi, Matter commissioning/CASE status, and WeMo state |
-| `on` / `off` / `toggle` | Control the Belkin F7C027de directly and sync Matter |
-| `discover` | Re-run SSDP discovery for the Belkin F7C027de |
-| `pair` | Reprint the Matter manual pairing code and QR URL |
-| `reset` | Decommission Matter fabric (to re-pair with another account) |
-| `help` | List commands |
-
-You can also **hold the board's `BOOT` button for 5 seconds** to decommission Matter.
+- **From the web dashboard:** Click **Reset Matter Pairing** at `http://<ESP32_IP>/`.
+- **From hardware:** Hold the board's **`BOOT` (`D0`) button for 5 seconds** to decommission the Matter fabric.
 
 ---
 
 ## Troubleshooting
 
+- **`.dram0.bss will not fit in region dram0_0_seg` compile error:**
+  - Make sure **both** `USB CDC On Boot` and `PSRAM` are set to **`Disabled`** and **Partition Scheme** is **`Matter 4MB with spiffs`**.
+- **Board port disappears after flashing:**
+  - Expected because `USB CDC On Boot` is `Disabled` to save DRAM. Check the bridge via `http://<ESP32_IP>/` in your browser, and hold `BOOT` + tap `RESET` whenever you want to upload new firmware.
 - **Alexa fails to find the Matter device:**
   - Make sure your phone, Echo, ESP32-S2, and F7C027de are all on the **same subnet** (no Guest Wi-Fi / AP isolation).
   - Matter relies on **mDNS** and **IPv6 link-local** (`fe80::`) on your LAN; ensure multicast / mDNS isn't blocked by your router.
-- **`No matching Belkin WeMo switch answered SSDP`:**
+- **`Not discovered yet` for the WeMo switch:**
   - Verify the F7C027de responds on your LAN with `python3 scripts/wemo_tool.py discover`.
   - If your router blocks SSDP multicast, find the plug's IP in your router DHCP table and set `#define WEMO_IP "192.168.x.x"` in `config_local.h`.
-- **`Sketch too large` compile error:**
-  - Confirm **Partition Scheme** is set to `Matter 4MB with spiffs` or `Huge APP (3MB No OTA/1MB SPIFFS)`.

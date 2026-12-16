@@ -5,9 +5,14 @@
  * On/Off Plug-in Unit over local Wi-Fi, bypassing Belkin's retired cloud.
  *
  * Required Arduino-ESP32 Core: v3.1+ (tested with esp32:esp32 4.0.0)
- * Recommended Board Options:
- *   - Partition Scheme: "Matter 4MB with spiffs" (or "Huge APP (3MB No OTA/1MB SPIFFS)")
- *   - USB CDC On Boot:  "Enabled"
+ * REQUIRED Board Options on ESP32-S2 (to fit Matter in internal .dram0.bss):
+ *   - Partition Scheme: "Matter 4MB with spiffs"
+ *   - USB CDC On Boot:  "Disabled"
+ *   - PSRAM:            "Disabled"
+ *   - Upload Mode:      "Internal USB" (hold BOOT + tap RESET to upload)
+ *
+ * Because USB CDC is disabled to save DRAM, open http://<ESP32_IP>/ in any
+ * browser on your LAN to view the Matter pairing code, QR URL, and controls.
  */
 
 #include <Arduino.h>
@@ -27,6 +32,7 @@ constexpr uint8_t kDecommissionButtonPin = 0;
 MatterOnOffPlugin OnOffPlugin;
 MatterButton bootButton;
 WemoClient wemo;
+WiFiServer webServer(80);
 
 portMUX_TYPE gCommandMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool gPendingCommand = false;
@@ -35,6 +41,7 @@ volatile bool gTargetState = false;
 uint32_t gIgnorePollUntilMs = 0;
 uint32_t gLastPollMs = 0;
 uint32_t gLastWifiRetryMs = 0;
+bool gPendingDecommission = false;
 String gSerialBuffer;
 
 void setStatusLed(bool on) {
@@ -73,15 +80,8 @@ void printPairingInfo() {
 }
 
 void printHelp() {
-  Serial.println("Serial commands:");
-  Serial.println("  on       - Turn Belkin F7C027de ON and sync Alexa");
-  Serial.println("  off      - Turn Belkin F7C027de OFF and sync Alexa");
-  Serial.println("  toggle   - Toggle Belkin F7C027de state");
-  Serial.println("  status   - Print Wi-Fi, Matter, and WeMo status");
-  Serial.println("  discover - Re-run SSDP discovery for Belkin WeMo");
-  Serial.println("  pair     - Print Matter pairing code & QR URL");
-  Serial.println("  reset    - Decommission Matter fabric (factory reset)");
-  Serial.println("  help     - Show this help");
+  Serial.println("Serial commands (UART0):");
+  Serial.println("  on / off / toggle | status | discover | pair | reset | help");
 }
 
 bool applyStateToWemo(bool turnOn) {
@@ -95,6 +95,16 @@ bool applyStateToWemo(bool turnOn) {
   }
   Serial.println("[bridge] Failed to reach Belkin F7C027de.");
   return false;
+}
+
+bool setBridgeState(bool turnOn) {
+  gIgnorePollUntilMs = millis() + WEMO_POLL_COOLDOWN_MS;
+  if (!applyStateToWemo(turnOn)) {
+    return false;
+  }
+  OnOffPlugin.setOnOff(turnOn);
+  setStatusLed(turnOn);
+  return true;
 }
 
 // Executed inside the Matter task context — keep non-blocking!
@@ -177,6 +187,128 @@ void handleDecommissionButton() {
       Matter.decommission();
     }
   }
+  if (gPendingDecommission) {
+    gPendingDecommission = false;
+    delay(200);
+    Matter.decommission();
+  }
+}
+
+String htmlEscape(const String &in) {
+  String out;
+  out.reserve(in.length());
+  for (size_t i = 0; i < in.length(); ++i) {
+    char c = in[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+void handleWebClient() {
+  WiFiClient client = webServer.accept();
+  if (!client) {
+    return;
+  }
+
+  String requestLine;
+  const uint32_t deadline = millis() + 400;
+  while (client.connected() && millis() < deadline) {
+    if (client.available()) {
+      requestLine = client.readStringUntil('\n');
+      requestLine.trim();
+      break;
+    }
+    delay(1);
+  }
+  while (client.available()) {
+    client.read();
+  }
+
+  String actionNotice;
+  bool redirectHome = false;
+  if (requestLine.startsWith("GET /on ")) {
+    actionNotice = setBridgeState(true) ? "Switched ON" : "Failed to switch ON";
+    redirectHome = true;
+  } else if (requestLine.startsWith("GET /off ")) {
+    actionNotice = setBridgeState(false) ? "Switched OFF" : "Failed to switch OFF";
+    redirectHome = true;
+  } else if (requestLine.startsWith("GET /discover ")) {
+    wemo.discover();
+    redirectHome = true;
+  } else if (requestLine.startsWith("GET /reset ")) {
+    gPendingDecommission = true;
+    actionNotice = "Decommissioning Matter fabric...";
+  }
+
+  if (redirectHome) {
+    client.println("HTTP/1.1 303 See Other");
+    client.println("Location: /");
+    client.println("Connection: close");
+    client.println();
+    client.stop();
+    return;
+  }
+
+  const bool commissioned = Matter.isDeviceCommissioned();
+  const bool online = Matter.isOnline();
+  const bool pluginOn = OnOffPlugin.getOnOff();
+  const String pairingCode = Matter.isStackStarted() ? Matter.getManualPairingCode() : String("N/A");
+  const String qrUrl = Matter.isStackStarted() ? Matter.getOnboardingQRCodeUrl() : String("");
+
+  String html;
+  html.reserve(1800);
+  html += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+          "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+          "<title>ESP32-S2 WeMo Alexa Bridge</title>"
+          "<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:24px auto;padding:0 16px;color:#111}"
+          ".card{border:1px solid #ddd;border-radius:10px;padding:16px;margin:14px 0}"
+          ".btn{display:inline-block;padding:10px 16px;border-radius:8px;text-decoration:none;color:#fff;background:#0b57d0;margin:4px 6px 4px 0}"
+          ".btn.off{background:#555}.btn.warn{background:#b3261e}"
+          "code{background:#f3f3f3;padding:2px 6px;border-radius:4px;font-size:1.05em}</style></head><body>"
+          "<h2>ESP32-S2 Belkin F7C027de Bridge</h2>";
+
+  if (actionNotice.length()) {
+    html += "<p><b>" + htmlEscape(actionNotice) + "</b></p>";
+  }
+
+  html += "<div class='card'><h3>Alexa / Matter Status</h3>";
+  html += "<p>Commissioned: <b>" + String(commissioned ? "Yes" : "No (ready to pair)") + "</b><br>";
+  html += "Controller Session: <b>" + String(online ? "Connected" : "Waiting") + "</b></p>";
+  if (!commissioned) {
+    html += "<p>Manual Pairing Code: <code>" + htmlEscape(pairingCode) + "</code></p>";
+    if (qrUrl.length()) {
+      html += "<p><a href='" + htmlEscape(qrUrl) + "' target='_blank'>Open Matter QR Code</a></p>";
+    }
+    html += "<p><small>In Alexa App: Devices &rarr; + &rarr; Add Device &rarr; Matter &rarr; Enter code.</small></p>";
+  }
+  html += "</div>";
+
+  html += "<div class='card'><h3>Belkin F7C027de Switch</h3>";
+  if (wemo.hasEndpoint()) {
+    html += "<p>Name: <b>" + htmlEscape(wemo.friendlyName().length() ? wemo.friendlyName() : "Belkin WeMo") + "</b><br>";
+    html += "Endpoint: <code>" + wemo.ip().toString() + ":" + String(wemo.port()) + "</code><br>";
+    html += "State: <b>" + String(pluginOn ? "ON" : "OFF") + "</b></p>";
+  } else {
+    html += "<p>Status: <b>Not discovered yet</b> (check 2.4 GHz Wi-Fi / SSDP)</p>";
+  }
+  html += "<p><a class='btn' href='/on'>Turn ON</a>"
+          "<a class='btn off' href='/off'>Turn OFF</a>"
+          "<a class='btn' href='/discover'>Re-Discover</a></p></div>";
+
+  html += "<div class='card'><small>ESP32 IP: <code>" + WiFi.localIP().toString() + "</code></small><br><br>"
+          "<a class='btn warn' href='/reset' onclick='return confirm(\"Reset Matter pairing?\")'>Reset Matter Pairing</a>"
+          "</div></body></html>";
+
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/html; charset=utf-8");
+  client.println("Connection: close");
+  client.println();
+  client.print(html);
+  client.stop();
 }
 
 void executeSerialCommand(const String &rawCmd) {
@@ -189,10 +321,7 @@ void executeSerialCommand(const String &rawCmd) {
 
   if (cmd == "on" || cmd == "off" || cmd == "toggle") {
     bool nextState = (cmd == "on") ? true : (cmd == "off") ? false : !OnOffPlugin.getOnOff();
-    gIgnorePollUntilMs = millis() + WEMO_POLL_COOLDOWN_MS;
-    if (applyStateToWemo(nextState)) {
-      OnOffPlugin.setOnOff(nextState);
-      setStatusLed(nextState);
+    if (setBridgeState(nextState)) {
       Serial.printf("[serial] Switch set to %s\r\n", nextState ? "ON" : "OFF");
     }
   } else if (cmd == "discover") {
@@ -243,12 +372,6 @@ void handleSerialConsole() {
 
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
-  // Brief wait so native USB CDC consoles catch boot logs without blocking headless use.
-  const uint32_t serialWaitStart = millis();
-  while (!Serial && (millis() - serialWaitStart < 1500)) {
-    delay(10);
-  }
-
   Serial.println("\r\n=== ESP32-S2 Belkin F7C027de -> Alexa Matter Bridge ===");
   initStatusLed();
   bootButton.begin(kDecommissionButtonPin);
@@ -257,6 +380,7 @@ void setup() {
     Serial.println("[warn] WIFI_SSID is still set to the placeholder in config.h!");
   }
 
+  WiFi.setHostname("esp32-wemo-bridge");
 #if !CONFIG_ENABLE_CHIPOBLE
   matterConnectWiFi(WIFI_SSID, WIFI_PASSWORD);
 #else
@@ -288,14 +412,16 @@ void setup() {
   Matter.setDeviceName(MATTER_DEVICE_NAME);
   Matter.begin();
 
-  matterWaitUntilReady();
-  OnOffPlugin.updateAccessory();
+  webServer.begin();
+  Serial.printf("[web] Dashboard ready at http://%s/\r\n", WiFi.localIP().toString().c_str());
+  printPairingInfo();
   printHelp();
 }
 
 void loop() {
   matterRestartIfNoFabric();
   ensureWiFiConnected();
+  handleWebClient();
   handleDecommissionButton();
   handleSerialConsole();
   processPendingMatterCommand();
